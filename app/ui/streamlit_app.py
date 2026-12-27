@@ -239,13 +239,13 @@ ctrl1, ctrl2, ctrl3 = st.columns([2.5, 1.5, 1.5])
 with ctrl1:
     mode_label = st.radio(
         "Retrieval Engine",
-        options=["Traditional RAG", "K-Graph", "Hybrid (Both)"],
+        options=["BM25 RAG", "K-Graph", "Hybrid (Both)"],
         index=2,
         horizontal=True,
         key="rag_mode_toggle",
     )
     mode_map = {
-        "Traditional RAG": "traditional",
+        "BM25 RAG": "BM25+Rerank",
         "K-Graph": "kgraph",
         "Hybrid (Both)": "hybrid",
     }
