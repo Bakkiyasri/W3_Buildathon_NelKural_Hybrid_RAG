@@ -31,7 +31,9 @@ def save_atomic_snapshot(html: str, source_url: str, http_status: int) -> Path:
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "bytes": len(html.encode("utf-8")),
     }
-    _snapshot_meta_path(html_path).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    _snapshot_meta_path(html_path).write_text(
+        json.dumps(meta, indent=2), encoding="utf-8"
+    )
     return html_path
 
 
@@ -53,7 +55,11 @@ def load_offline_snapshot(source_url: str | None = None) -> ScrapedDocument:
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
 
-    title = soup.title.get_text(strip=True) if soup.title else "TNAU Paddy Schemes (Snapshot)"
+    title = (
+        soup.title.get_text(strip=True)
+        if soup.title
+        else "TNAU Paddy Schemes (Snapshot)"
+    )
     headings = soup.find_all(["h1", "h2", "h3", "h4", "strong", "b"])
     clean_text = soup.get_text(separator="\n", strip=True)
 
@@ -69,7 +75,9 @@ def load_offline_snapshot(source_url: str | None = None) -> ScrapedDocument:
     return doc
 
 
-def scrape_with_snapshot_fallback(url: str | None = None) -> tuple[ScrapedDocument, str]:
+def scrape_with_snapshot_fallback(
+    url: str | None = None,
+) -> tuple[ScrapedDocument, str]:
     """Try live scrape first; fall back to verified offline HTML snapshot on network failure."""
     try:
         doc = scrape_tnau_paddy_schemes(url=url, save_snapshot=True)

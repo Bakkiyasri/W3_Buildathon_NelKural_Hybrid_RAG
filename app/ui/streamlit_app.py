@@ -1,5 +1,6 @@
 import os
 from typing import Any
+
 import requests
 import streamlit as st
 
@@ -59,7 +60,7 @@ st.markdown(
         border-bottom: 2px solid #D9D2C5;
       }
 
-     * Retrieval Engine horizontal radio circles & labels */
+      /* Retrieval Engine horizontal radio circles & labels (paddy green) */
       [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child {
         background-color: #E7F3E9 !important;
         border-color: #2E6F40 !important;
@@ -85,7 +86,7 @@ st.markdown(
         color: #163B20 !important;
         font-weight: 700 !important;
       }
-      
+
       /* Scheme Scope (st.selectbox) - paddy green box + green popover options */
       [data-testid="stSelectbox"] [data-baseweb="select"] > div {
         background-color: #E7F3E9 !important;
@@ -102,18 +103,24 @@ st.markdown(
         background-color: #CBE5D1 !important;
         border-color: #1E4D2B !important;
       }
-      [data-baseweb="popover"] ul[role="listbox"],
-      [data-baseweb="popover"] [role="option"] {
+      [data-testid="stSelectbox"] [data-baseweb="popover"] [role="option"],
+      [data-testid="stSelectbox"] [data-baseweb="popover"] [role="option"] {
         background-color: #F4F9F5 !important;
         color: #163B20 !important;
       }
-      [data-baseweb="popover"] [role="option"]:hover,
-      [data-baseweb="popover"] [aria-selected="true"] {
+      [data-testid="stSelectbox"] [data-baseweb="popover"] [role="option"]:hover,
+      [data-testid="stSelectbox"] [data-baseweb="popover"] [aria-selected="true"] {
         background-color: #2E6F40 !important;
         color: #FFFFFF !important;
       }
-    
-      /* Action buttons (e.g., Run DeepEval Check) */
+
+      /* Slider accent */
+      [data-testid="stSlider"] [data-testid="stThumbValue"],
+      [data-testid="stSlider"] label {
+        color: #163B20 !important;
+      }
+
+      /* Action buttons (e.g., Clear, Run DeepEval Check) */
       div.stButton > button {
         background-color: #2E6F40 !important;
         color: #FFFFFF !important;
@@ -188,6 +195,8 @@ if "active_turn_id" not in st.session_state:
     st.session_state.active_turn_id = None
 if "source_cache" not in st.session_state:
     st.session_state.source_cache = {}
+if "reset_version" not in st.session_state:
+    st.session_state.reset_version = 0
 
 
 def fetch_health() -> dict[str, Any] | None:
@@ -234,28 +243,29 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Always-visible RAG Mode Toggle, Scope Selector & Health Strip
-ctrl1, ctrl2, ctrl3 = st.columns([2.5, 1.5, 1.5])
+# Always-visible RAG Mode Toggle, Scope Selector, Top-K Slider & Health Strip
+ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([2.3, 1.3, 1.0, 1.4])
 with ctrl1:
     mode_label = st.radio(
         "Retrieval Engine",
-        options=["BM25 RAG", "K-Graph", "Hybrid (Both)"],
+        options=["Traditional RAG", "K-Graph", "Hybrid (Both)"],
         index=2,
         horizontal=True,
-        key="rag_mode_toggle",
+        key=f"rag_mode_toggle_{st.session_state.reset_version}",
     )
     mode_map = {
-        "BM25 RAG": "BM25+Rerank",
+        "Traditional RAG": "traditional",
         "K-Graph": "kgraph",
         "Hybrid (Both)": "hybrid",
     }
-    selected_mode = mode_map[mode_label or "Hybrid (Both)"]
+    selected_mode = mode_map[mode_label]
 
 with ctrl2:
     scope_label = st.selectbox(
         "Scheme Scope",
         options=["All TN Applicable", "State Level", "Central Level"],
         index=0,
+        key=f"scope_select_{st.session_state.reset_version}",
     )
     scope_map = {
         "All TN Applicable": "all",
@@ -265,6 +275,17 @@ with ctrl2:
     selected_scope = scope_map[scope_label]
 
 with ctrl3:
+    top_k = st.slider(
+        "Top-K",
+        min_value=1,
+        max_value=10,
+        value=4,
+        step=1,
+        help="Number of top retrieved chunks / graph records to pass to the LLM",
+        key=f"top_k_slider_{st.session_state.reset_version}",
+    )
+
+with ctrl4:
     health = fetch_health()
     if health:
         o_ok = health["openai"]["status"] == "ready"
@@ -286,10 +307,10 @@ with st.expander(
     expanded=len(st.session_state.messages) == 0,
 ):
     st.markdown("""
-        * **Quality Seed Programs:** Seed Multiplication Scheme, Seed Village Scheme (50% cost foundation/certified seeds + 3-day training).
-        * **Productivity & Crop Demonstrations:** Cereals Development Programme - Paddy (SRI & IPM / FFS), IAMWARM via Water Users' Associations.
-        * **Inputs, Infrastructure & Credit/Insurance:** Hybrid/HYV seeds, micronutrients, INM/plant protection (excluding Kerala-only schemes).
-        * **Full Scheme Details & Contacts:** Benefits, eligibility, and **AAO** (village) → **ASO/DAO/AO/ADA** (block) → **JDA** (district).
+        * **Quality Seed Programs:**
+        * **Productivity & Crop Demonstrations:** 
+        * **Inputs, Infrastructure & Credit/Insurance:** 
+        * **Full Scheme Details & Contacts:** 
         """)
 
 # Multilingual Search label
@@ -313,7 +334,19 @@ with chat_col:
                     unsafe_allow_html=True,
                 )
 
-    prompt_to_send = st.chat_input("Ask NelKural in English, தமிழ், or Tanglish...")
+    prompt_to_send = st.chat_input(
+        "Ask NelKural in English, தமிழ், or Tanglish...",
+        key=f"chat_input_{st.session_state.reset_version}",
+    )
+
+    _, clear_col = st.columns([5.0, 1.0])
+    with clear_col:
+        if st.button("Clear", key="clear_chat_btn", width="stretch"):
+            st.session_state.messages = []
+            st.session_state.active_turn_id = None
+            st.session_state.source_cache = {}
+            st.session_state.reset_version += 1
+            st.rerun()
 
     if prompt_to_send:
         st.session_state.messages.append({"role": "user", "content": prompt_to_send})
@@ -328,6 +361,7 @@ with chat_col:
                     "mode": selected_mode,
                     "scope": selected_scope,
                     "officer_level": "all",
+                    "top_k": top_k,
                 },
                 timeout=45,
             )
@@ -365,6 +399,7 @@ with chat_col:
 
 with inspector_col:
     st.markdown("### Retrieval & Guardrail Inspector")
+
     active_tid = st.session_state.active_turn_id
     if active_tid:
         payload = fetch_sources(active_tid) or {}

@@ -1,31 +1,97 @@
+import os
 import uuid
+from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
 
-from app.api.health import router as health_router
-from app.config import get_settings
-from app.models.schemas import (
-    ActionProperties,
-    LanguageCode,
-    RAGMode,
-    SchemeScope,
+# Load .env before importing app.config or LangChain/OpenAI services so tracing env vars are present
+ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+load_dotenv(dotenv_path=ENV_PATH, override=False)
+
+from app.config import get_settings  # noqa: E402
+from app.models.schemas import (  # noqa: E402
+    ChatRequest,
+    ChatResponse,
+    EvalRequest,
+    EvalResponse,
+    HealthResponse,
     SourceEvidence,
+    SourcesResponse,
 )
-from app.services.evaluator import evaluate_rag_response
-from app.services.guardrails import NelKuralGuardrails
-from app.services.hybrid_rag import HybridRAGService
-from app.services.kg_query import OfficerLevel, Neo4jSchemeQueryService
-from app.services.translator import detect_language_style
+from app.services.deepeval_service import DeepEvalService  # noqa: E402
+from app.services.guardrails_service import NelKuralGuardrails  # noqa: E402
+from app.services.hybrid_rag import HybridRAGService  # noqa: E402
+from app.services.kgraph_service import KGraphService  # noqa: E402
+
+try:
+    from langsmith import traceable
+    from langsmith.run_helpers import tracing_context
+except Exception:  # pragma: no cover
+
+    def traceable(*_args, **_kwargs):
+        def _decorator(fn):
+            return fn
+
+        return _decorator
+
+    def tracing_context(*_args, **_kwargs):
+        from contextlib import nullcontext
+
+        return nullcontext()
+
 
 settings = get_settings()
 
+# Resolve LangSmith tracing config across LangChain v2 and LangSmith env/settings names
+tracing_enabled = bool(
+    getattr(settings, "langchain_tracing_v2", False)
+    or getattr(settings, "langsmith_tracing", False)
+    or os.getenv("LANGCHAIN_TRACING_V2", "").strip().lower() in ("true", "1", "yes")
+    or os.getenv("LANGSMITH_TRACING", "").strip().lower() in ("true", "1", "yes")
+)
+langchain_api_key = (
+    getattr(settings, "langchain_api_key", "")
+    or getattr(settings, "langsmith_api_key", "")
+    or os.getenv("LANGCHAIN_API_KEY", "")
+    or os.getenv("LANGSMITH_API_KEY", "")
+).strip()
+langchain_endpoint = (
+    getattr(settings, "langchain_endpoint", "")
+    or getattr(settings, "langsmith_endpoint", "")
+    or os.getenv("LANGCHAIN_ENDPOINT", "")
+    or os.getenv("LANGSMITH_ENDPOINT", "")
+    or "https://api.smith.langchain.com"
+).strip()
+langchain_project = (
+    getattr(settings, "langchain_project", "")
+    or getattr(settings, "langsmith_project", "")
+    or os.getenv("LANGCHAIN_PROJECT", "")
+    or os.getenv("LANGSMITH_PROJECT", "")
+    or "LangChain_Tracing"
+).strip()
+
+# Mirror both LANGCHAIN_* and LANGSMITH_* keys so LangChain + LangSmith clients agree
+if tracing_enabled:
+    os.environ["LANGSMITH_TRACING"] = "true"
+    os.environ["LANGCHAIN_TRACING_V2"] = "true"
+    os.environ["LANGSMITH_ENDPOINT"] = langchain_endpoint
+    os.environ["LANGCHAIN_ENDPOINT"] = langchain_endpoint
+    os.environ["LANGSMITH_PROJECT"] = langchain_project
+    os.environ["LANGCHAIN_PROJECT"] = langchain_project
+    if langchain_api_key:
+        os.environ["LANGSMITH_API_KEY"] = langchain_api_key
+        os.environ["LANGCHAIN_API_KEY"] = langchain_api_key
+
+openai_chat_model = getattr(settings, "openai_chat_model", "gpt-4o-mini")
+neo4j_uri = getattr(settings, "neo4j_uri", "") or "local_fallback"
+
 app = FastAPI(
-    title=f"{settings.app_name} API",
-    description=settings.app_caption,
-    version="0.1.0",
+    title="NelKural — The voice of Paddy API",
+    version="1.0.0",
+    description="Hybrid RAG + Neo4j Knowledge Graph + Guardrails + DeepEval API for Tamil Nadu paddy schemes.",
 )
 
 app.add_middleware(
@@ -36,171 +102,204 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(health_router)
-
+rag_service = HybridRAGService()
+kg_service = KGraphService()
 guardrails = NelKuralGuardrails()
-hybrid_rag = HybridRAGService()
-_source_store: dict[str, dict[str, Any]] = {}
+eval_service = DeepEvalService()
+
+TURN_CACHE: dict[str, dict[str, Any]] = {}
 
 
-class ChatRequest(BaseModel):
-    query: str = Field(..., min_length=1)
-    mode: RAGMode = "hybrid"
-    scope: SchemeScope = "all"
-    officer_level: OfficerLevel = "all"
-    language: LanguageCode | None = None
+def _detect_language(query: str) -> str:
+    if any("\u0b80" <= ch <= "\u0bff" for ch in query):
+        return "ta"
+    lowered = query.lower()
+    tanglish_markers = (
+        "nel",
+        "vilai",
+        "maanam",
+        "thittam",
+        "kadai",
+        "sabha",
+        "padhivu",
+        "eppadi",
+        "sollunga",
+        "enakku",
+    )
+    if any(marker in lowered for marker in tanglish_markers):
+        return "tanglish"
+    return "en"
 
 
-class ChatResponse(BaseModel):
-    turn_id: str
-    app_name: str
-    app_caption: str
-    mode_used: RAGMode
-    scope_used: SchemeScope
-    language_detected: LanguageCode
-    answer: str
-    guardrail_notice: str | None = None
-    fallback_used: bool = False
-    sources: list[SourceEvidence] = Field(default_factory=list)
-    action_properties: ActionProperties
-
-
-class EvalRequest(BaseModel):
-    query: str
-    answer: str
-    retrieval_context: list[str] = Field(default_factory=list)
-    expected_output: str | None = None
-
-
-@app.post("/chat", response_model=ChatResponse)
-def chat_endpoint(req: ChatRequest) -> ChatResponse:
-    turn_id = str(uuid.uuid4())[:12]
-    lang = req.language or detect_language_style(req.query)
-
-    decision = guardrails.check_input(req.query, trace_id=turn_id)
-    if not decision.allowed:
+@traceable(name="NelKural.chat_pipeline", run_type="chain")
+def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatResponse:
+    input_check = guardrails.check_input(req.query)
+    if not input_check.allowed:
+        sources: list[SourceEvidence] = []
+        action_props = {
+            "guardrails_status": "blocked_input",
+            "tracing_enabled": tracing_enabled,
+            "tracing_project": langchain_project,
+            "scope": req.scope,
+            "officer_level": req.officer_level,
+        }
+        TURN_CACHE[turn_id] = {
+            "turn_id": turn_id,
+            "query": req.query,
+            "mode_used": req.mode,
+            "fallback_used": False,
+            "answer": input_check.message,
+            "sources": [],
+            "action_properties": action_props,
+        }
         return ChatResponse(
             turn_id=turn_id,
-            app_name=settings.app_name,
-            app_caption=settings.app_caption,
             mode_used=req.mode,
-            scope_used=req.scope,
-            language_detected=lang,
-            answer=decision.notice or "Query blocked by NelKural guardrails.",
-            guardrail_notice=decision.notice,
+            answer=input_check.message,
+            sources=sources,
             fallback_used=False,
-            sources=[],
-            action_properties=decision.action_properties,
+            guardrail_notice=input_check.reason,
+            action_properties=action_props,
         )
 
     sources: list[SourceEvidence] = []
     fallback_used = False
 
-    # 1. Traditional Hybrid RAG (FAISS + BM25 + Rerank + conditional Web-BM25 fallback)
-    if req.mode in ("traditional", "hybrid"):
-        rag_sources, fallback_used = hybrid_rag.retrieve(
+    if req.mode == "traditional":
+        sources, fallback_used = rag_service.retrieve(
             query=req.query,
             scope=req.scope,
-            top_k=4,
+            top_k=req.top_k,
         )
-        sources.extend(rag_sources)
-
-    # 2. Knowledge Graph (Neo4j Cypher)
-    if req.mode in ("kgraph", "hybrid"):
-        kg_service: Neo4jSchemeQueryService | None = None
-        try:
-            kg_service = Neo4jSchemeQueryService()
-            kg_sources = kg_service.query_schemes(
-                question=req.query,
-                scope=req.scope,
-                officer_level=req.officer_level,
-                limit=4,
-            )
-            sources.extend(kg_sources)
-        except Exception as exc:
-            if req.mode == "kgraph":
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"Neo4j K-Graph unavailable: {str(exc)[:160]}",
-                ) from exc
-        finally:
-            if kg_service is not None:
-                kg_service.close()
-
-    # 3. Synthesize grounded answer (OpenAI gpt-4o-mini)
-    if sources:
-        raw_answer = hybrid_rag.synthesize_answer(
+    elif req.mode == "kgraph":
+        sources = kg_service.retrieve(
             query=req.query,
-            evidence=sources,
-            language_hint=lang,
+            scope=req.scope,
+            officer_level=req.officer_level,
+            top_k=req.top_k,
         )
-    else:
-        raw_answer = (
-            "No matching Tamil Nadu paddy scheme records were found in the current index. "
-            "Try running ingestion or switching retrieval mode to Hybrid."
+        fallback_used = False
+    else:  # hybrid
+        rag_hits, rag_fallback = rag_service.retrieve(
+            query=req.query,
+            scope=req.scope,
+            top_k=req.top_k,
         )
+        kg_hits = kg_service.retrieve(
+            query=req.query,
+            scope=req.scope,
+            officer_level=req.officer_level,
+            top_k=req.top_k,
+        )
+        sources = (rag_hits + kg_hits)[: max(req.top_k * 2, req.top_k)]
+        fallback_used = rag_fallback
 
-    contexts = [s.excerpt for s in sources]
-    grounded_answer, is_grounded = guardrails.check_output(raw_answer, contexts)
+    answer = rag_service.synthesize_answer(
+        query=req.query,
+        evidence=sources,
+        language_hint=lang_hint,  # type: ignore[arg-type]
+    )
 
-    action_props = decision.action_properties
-    action_props.deepeval_scores["grounded_heuristic"] = 1.0 if is_grounded else 0.0
+    output_check = guardrails.check_output(answer=answer, sources=sources)
+    final_answer = output_check.message if not output_check.allowed else answer
 
-    _source_store[turn_id] = {
+    action_props = {
+        "guardrails_status": "pass" if output_check.allowed else "flagged_output",
+        "tracing_enabled": tracing_enabled,
+        "tracing_project": langchain_project,
+        "scope": req.scope,
+        "officer_level": req.officer_level,
+        "language_detected": lang_hint,
+    }
+
+    TURN_CACHE[turn_id] = {
         "turn_id": turn_id,
+        "query": req.query,
         "mode_used": req.mode,
         "fallback_used": fallback_used,
+        "answer": final_answer,
         "sources": [s.model_dump() for s in sources],
-        "action_properties": action_props.model_dump(),
+        "action_properties": action_props,
     }
 
     return ChatResponse(
         turn_id=turn_id,
-        app_name=settings.app_name,
-        app_caption=settings.app_caption,
         mode_used=req.mode,
-        scope_used=req.scope,
-        language_detected=lang,
-        answer=grounded_answer,
-        guardrail_notice=decision.notice,
-        fallback_used=fallback_used,
+        answer=final_answer,
         sources=sources,
+        fallback_used=fallback_used,
+        guardrail_notice=output_check.reason if not output_check.allowed else None,
         action_properties=action_props,
     )
 
 
-@app.get("/sources/{turn_id}")
-def get_sources(turn_id: str) -> dict[str, Any]:
-    payload = _source_store.get(turn_id)
-    if not payload:
-        raise HTTPException(
-            status_code=404, detail=f"No sources cached for turn_id={turn_id}"
-        )
-    return payload
-
-
-@app.get("/escalation")
-def get_escalation(scheme: str = "Seed Village") -> dict[str, str]:
-    kg_service: Neo4jSchemeQueryService | None = None
-    try:
-        kg_service = Neo4jSchemeQueryService()
-        return kg_service.escalation_lookup(scheme)
-    except Exception:
-        return {
-            "village_aao": "Assistant Agricultural Officer (AAO)",
-            "block": "ASO / DAO / AO / ADA",
-            "district_jda": "Joint Director of Agriculture (JDA)",
-        }
-    finally:
-        if kg_service is not None:
-            kg_service.close()
-
-
-@app.post("/eval")
-def run_eval(req: EvalRequest) -> dict[str, Any]:
-    return evaluate_rag_response(
-        query=req.query,
-        answer=req.answer,
-        retrieval_context=req.retrieval_context,
-        expected_output=req.expected_output,
+@app.get("/health", response_model=HealthResponse)
+def health() -> HealthResponse:
+    openai_ok = bool(
+        getattr(settings, "openai_api_key", "") or os.getenv("OPENAI_API_KEY", "")
     )
+    faiss_ok = rag_service._vectorstore is not None
+    neo4j_ok = kg_service.is_connected()
+
+    return HealthResponse(
+        status="ok",
+        openai={
+            "status": "ready" if openai_ok else "missing_key",
+            "model": openai_chat_model,
+        },
+        faiss={
+            "status": "ready" if faiss_ok else "fallback_only",
+            "corpus_rows": len(rag_service._corpus),
+        },
+        neo4j={
+            "status": "ready" if neo4j_ok else "fallback_only",
+            "uri": neo4j_uri,
+        },
+        tracing={
+            "enabled": tracing_enabled,
+            "project": langchain_project,
+            "endpoint": langchain_endpoint,
+            "api_key_set": bool(langchain_api_key),
+        },
+    )
+
+
+@app.post("/chat", response_model=ChatResponse)
+def chat(req: ChatRequest) -> ChatResponse:
+    turn_id = str(uuid.uuid4())[:13]
+    lang_hint = _detect_language(req.query)
+
+    with tracing_context(
+        enabled=tracing_enabled,
+        project_name=langchain_project,
+        metadata={"turn_id": turn_id, "mode": req.mode, "scope": req.scope},
+    ):
+        return _run_chat_pipeline(req=req, turn_id=turn_id, lang_hint=lang_hint)
+
+
+@app.get("/sources/{turn_id}", response_model=SourcesResponse)
+def get_sources(turn_id: str) -> SourcesResponse:
+    record = TURN_CACHE.get(turn_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Turn '{turn_id}' not found")
+    return SourcesResponse(
+        turn_id=record["turn_id"],
+        query=record["query"],
+        mode_used=record["mode_used"],
+        fallback_used=record["fallback_used"],
+        answer=record["answer"],
+        sources=[SourceEvidence(**item) for item in record["sources"]],
+        action_properties=record["action_properties"],
+    )
+
+
+@app.post("/eval", response_model=EvalResponse)
+@traceable(name="NelKural.eval", run_type="chain")
+def evaluate(req: EvalRequest) -> EvalResponse:
+    with tracing_context(enabled=tracing_enabled, project_name=langchain_project):
+        scores = eval_service.evaluate(
+            query=req.query,
+            answer=req.answer,
+            retrieval_context=req.retrieval_context,
+        )
+    return EvalResponse(scores=scores)

@@ -31,7 +31,9 @@ DEFAULT_BENCHMARK = [
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run NelKural DeepEval benchmark suite.")
+    parser = argparse.ArgumentParser(
+        description="Run NelKural DeepEval benchmark suite."
+    )
     parser.add_argument(
         "--mode",
         type=str,
@@ -107,7 +109,9 @@ def main() -> None:
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    out_path.write_text(
+        json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
     print(f"Saved evaluation report to {out_path}")
 
 

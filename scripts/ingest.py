@@ -63,7 +63,9 @@ def main() -> None:
     # 3. Build FAISS + BM25 index
     rag = HybridRAGService(index_dir=settings.faiss_index_dir)
     chunk_count = rag.build_index(schemes)
-    print(f"[3/4] Built FAISS + BM25 index with {chunk_count} chunks at {settings.faiss_index_dir}")
+    print(
+        f"[3/4] Built FAISS + BM25 index with {chunk_count} chunks at {settings.faiss_index_dir}"
+    )
 
     # 4. Ingest into Neo4j Knowledge Graph (optional)
     if args.skip_neo4j:
