@@ -87,10 +87,31 @@ neo4j_uri = getattr(settings, "neo4j_uri", "") or "local_fallback"
 ENGINE_TIE_PRIORITY = {
     "hybrid": 0,
     "faiss": 1,
-    "bm25": 1,
-    "web_bm25": 2,
-    "kgraph": 3,
+    "reranker": 1,
+    "bm25": 2,
+    "web_bm25": 3,
+    "kgraph": 4,
 }
+
+GRAPH_INTENT_KEYWORDS = (
+    "loan",
+    "kcc",
+    "credit",
+    "paccs",
+    "waiver",
+    "scale of finance",
+    "sof",
+    "officer",
+    "aao",
+    "dao",
+    "ada",
+    "jda",
+    "escalat",
+    "who to contact",
+    "adhikari",
+    "kadan",
+    "thallubadi",
+)
 
 app = FastAPI(
     title="NelKural — The voice of Paddy API",
@@ -148,6 +169,11 @@ def _normalize_score(val: float | None) -> float:
     return num
 
 
+def _is_graph_query(query: str) -> bool:
+    q = query.lower()
+    return any(k in q for k in GRAPH_INTENT_KEYWORDS)
+
+
 def _select_highest_scoring_evidence(
     sources: list[SourceEvidence],
     limit: int,
@@ -175,6 +201,72 @@ def _select_highest_scoring_evidence(
         ranked = filtered or [ranked[0]]
 
     return ranked[:limit], winner_engine, ranked[0].score
+
+
+def _select_hybrid_evidence(
+    rag_hits: list[SourceEvidence],
+    kg_hits: list[SourceEvidence],
+    limit: int,
+    query: str = "",
+) -> tuple[list[SourceEvidence], str, float | None]:
+    """Always include both engines when available, and pick the winner by query intent."""
+    rag_ranked = sorted(
+        rag_hits,
+        key=lambda s: (
+            -_normalize_score(s.score),
+            ENGINE_TIE_PRIORITY.get((s.retrieval_engine or "").lower(), 9),
+        ),
+    )
+    kg_ranked = sorted(
+        kg_hits,
+        key=lambda s: (
+            -_normalize_score(s.score),
+            ENGINE_TIE_PRIORITY.get((s.retrieval_engine or "").lower(), 9),
+        ),
+    )
+
+    graph_preferred = _is_graph_query(query)
+
+    picked: list[SourceEvidence] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(item: SourceEvidence) -> None:
+        key = (item.section_title, (item.retrieval_engine or "").lower())
+        if key not in seen and len(picked) < limit:
+            seen.add(key)
+            picked.append(item)
+
+    # Put the intent-matched engine's top hit at index 0 (PRIMARY), then pair the other engine
+    if graph_preferred:
+        if kg_ranked:
+            _add(kg_ranked[0])
+        if rag_ranked:
+            _add(rag_ranked[0])
+    else:
+        if rag_ranked:
+            _add(rag_ranked[0])
+        if kg_ranked:
+            _add(kg_ranked[0])
+
+    # Interleave remaining results up to `limit`
+    for rag_item, kg_item in zip(rag_ranked[1:], kg_ranked[1:]):
+        if len(picked) >= limit:
+            break
+        if graph_preferred:
+            _add(kg_item)
+            _add(rag_item)
+        else:
+            _add(rag_item)
+            _add(kg_item)
+
+    for item in (kg_ranked + rag_ranked if graph_preferred else rag_ranked + kg_ranked):
+        if len(picked) >= limit:
+            break
+        _add(item)
+
+    winner_engine = picked[0].retrieval_engine or "unknown" if picked else "none"
+    top_score = picked[0].score if picked else None
+    return picked, winner_engine, top_score
 
 
 @traceable(name="NelKural.chat_pipeline", run_type="chain")
@@ -237,7 +329,7 @@ def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatRe
             limit=max(req.top_k, 1),
         )
         fallback_used = False
-    else:  # hybrid — highest-scoring source drives the response
+    else:  # hybrid — both Traditional RAG and K-Graph contribute; intent selects winner
         rag_hits, rag_fallback = rag_service.retrieve(
             query=req.query,
             scope=req.scope,
@@ -249,11 +341,13 @@ def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatRe
             officer_level=req.officer_level,
             top_k=req.top_k,
         )
-        combined = rag_hits + kg_hits
-        sources, winner_engine, top_score = _select_highest_scoring_evidence(
-            combined,
-            limit=max(req.top_k, 1),
-            min_margin=0.0,
+        print("RAG:", [(s.retrieval_engine, s.score) for s in rag_hits])
+        print("KG :", [(s.retrieval_engine, s.score) for s in kg_hits])
+        sources, winner_engine, top_score = _select_hybrid_evidence(
+            rag_hits=rag_hits,
+            kg_hits=kg_hits,
+            limit=max(req.top_k, 2),
+            query=req.query,
         )
         fallback_used = rag_fallback
 
