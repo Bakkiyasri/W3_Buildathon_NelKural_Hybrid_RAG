@@ -7,7 +7,7 @@ import streamlit as st
 API_BASE = os.getenv("NELKURAL_API_URL", "http://127.0.0.1:8000")
 
 st.set_page_config(
-    page_title="NelKural — The voice of Paddy",
+    page_title="நெல்குரல் — The voice of Paddy",
     page_icon="🌾",
     layout="wide",
 )
@@ -103,7 +103,6 @@ st.markdown(
         background-color: #CBE5D1 !important;
         border-color: #1E4D2B !important;
       }
-      [data-testid="stSelectbox"] [data-baseweb="popover"] [role="option"],
       [data-testid="stSelectbox"] [data-baseweb="popover"] [role="option"] {
         background-color: #F4F9F5 !important;
         color: #163B20 !important;
@@ -210,22 +209,111 @@ def fetch_health() -> dict[str, Any] | None:
 
 
 def fetch_sources(turn_id: str) -> dict[str, Any] | None:
+    cached = st.session_state.source_cache.get(turn_id)
     try:
         r = requests.get(f"{API_BASE}/sources/{turn_id}", timeout=5)
         if r.ok:
             data = r.json()
+            if not data.get("sources") and cached and cached.get("sources"):
+                merged = {**cached, **{k: v for k, v in data.items() if v is not None}}
+                merged["sources"] = cached["sources"]
+                st.session_state.source_cache[turn_id] = merged
+                return merged
             st.session_state.source_cache[turn_id] = data
             return data
     except Exception:
         pass
-    return st.session_state.source_cache.get(turn_id)
+    return cached
+
+
+def _format_graph_path(graph_path: Any) -> str:
+    if not graph_path:
+        return ""
+    if isinstance(graph_path, str):
+        return graph_path.strip()
+    if isinstance(graph_path, list):
+        return " -> ".join(str(part) for part in graph_path if part)
+    return str(graph_path)
+
+
+def _is_kgraph_source(src: dict[str, Any]) -> bool:
+    engine = str(src.get("retrieval_engine") or src.get("engine") or "").lower()
+    return engine in {"kgraph", "kg", "neo4j", "graph"} or bool(src.get("graph_path"))
+
+
+def _render_source_item(
+    idx: int, src: dict[str, Any], expanded: bool, is_primary: bool = False
+) -> None:
+    title = src.get("section_title") or src.get("title") or "Source"
+    engine = src.get("retrieval_engine") or src.get("engine") or "rag"
+    score = src.get("score")
+    url = (src.get("url") or "").strip()
+    excerpt = src.get("excerpt") or src.get("content") or ""
+    graph_path = _format_graph_path(src.get("graph_path"))
+
+    badge = " · PRIMARY" if is_primary else ""
+    score_label = f" · {score}" if score is not None else ""
+    with st.expander(
+        f"{idx}. {title} [{engine}{score_label}{badge}]", expanded=expanded
+    ):
+        if url:
+            st.markdown(f"**URL:** [{url}]({url})")
+        if graph_path:
+            st.caption("Knowledge Graph Path")
+            st.code(graph_path, language="text")
+        if excerpt:
+            st.write(excerpt)
+
+
+def _render_sources_section(sources: list[dict[str, Any]], mode_used: str) -> None:
+    if not sources:
+        st.info("No retrieved evidence cached for this turn.")
+        return
+
+    if mode_used == "hybrid":
+        st.markdown(
+            '<div class="nel-source-heading">Ranked Sources (Highest Score First)</div>',
+            unsafe_allow_html=True,
+        )
+        for idx, src in enumerate(sources, start=1):
+            _render_source_item(idx, src, expanded=(idx == 1), is_primary=(idx == 1))
+        return
+
+    kg_sources = [s for s in sources if _is_kgraph_source(s)]
+    rag_sources = [s for s in sources if not _is_kgraph_source(s)]
+
+    if mode_used == "kgraph":
+        st.markdown(
+            '<div class="nel-source-heading">Knowledge Graph Sources</div>',
+            unsafe_allow_html=True,
+        )
+        items_to_show = kg_sources or sources
+        for idx, src in enumerate(items_to_show, start=1):
+            _render_source_item(idx, src, expanded=(idx <= 2), is_primary=(idx == 1))
+        return
+
+    if rag_sources:
+        st.markdown(
+            '<div class="nel-source-heading">RAG / Web-BM25 Sources</div>',
+            unsafe_allow_html=True,
+        )
+        for idx, src in enumerate(rag_sources, start=1):
+            _render_source_item(idx, src, expanded=(idx == 1), is_primary=(idx == 1))
+
+    if kg_sources:
+        st.markdown(
+            '<div class="nel-source-heading">Knowledge Graph Paths</div>',
+            unsafe_allow_html=True,
+        )
+        for idx, src in enumerate(kg_sources, start=1):
+            _render_source_item(idx, src, expanded=(idx <= 2))
 
 
 # Header
 st.markdown(
     """
     <div class="nel-header">
-      <div style="font-size:1.65rem;font-weight:700;">🌾 NelKural</div>
+      <div style="font-size:1.65rem;font-weight:700;">🌾 நெல்குரல் </div>
       <div class="nel-caption">The voice of Paddy — Tamil Nadu Paddy Schemes Hybrid RAG Assistant</div>
     </div>
     """,
@@ -307,10 +395,10 @@ with st.expander(
     expanded=len(st.session_state.messages) == 0,
 ):
     st.markdown("""
-        * **Quality Seed Programs:**
-        * **Productivity & Crop Demonstrations:** 
-        * **Inputs, Infrastructure & Credit/Insurance:** 
-        * **Full Scheme Details & Contacts:** 
+- **Quality Seeds & Training:** Seed Multiplication and Seed Village schemes (up to 50% subsidy on foundation/certified seeds plus 3-day training) — *e.g., "Which documents do I need for 50% seed subsidy?"*
+- **Crop Yield & Demonstrations:** SRI cultivation, integrated pest management (IPM), Farmer Field Schools (FFS), and IAMWARM water-user demonstrations — *e.g., "How does SRI paddy differ from regular transplanting?"*
+- **Farm Inputs & Support:** Tamil Nadu subsidies for hybrid/HYV seeds, micronutrients, and plant protection — *e.g., "What micronutrient support is available for samba paddy?"*
+- **Eligibility & Who to Contact:** Scheme rules, required documents, and escalation contacts from village (**AAO**) and block (**ASO/DAO/AO/ADA**) to district (**JDA**) in English, Tamil (தமிழ்), or Tanglish.
         """)
 
 # Multilingual Search label
@@ -328,9 +416,15 @@ with chat_col:
             if role == "assistant" and msg.get("turn_id"):
                 tid = msg["turn_id"]
                 fb = " · Web-BM25 Fallback" if msg.get("fallback_used") else ""
+                winner = msg.get("winning_engine")
+                win_html = (
+                    f' &nbsp;&nbsp; Winner: <span class="nel-meta-pill">{winner}</span>'
+                    if winner and winner != "none"
+                    else ""
+                )
                 st.markdown(
                     f'Mode: <span class="nel-meta-pill">{msg.get("mode_used", "hybrid")}</span> '
-                    f'&nbsp;&nbsp; Trace: <span class="nel-meta-pill">{tid}</span>{fb}',
+                    f'&nbsp;&nbsp; Trace: <span class="nel-meta-pill">{tid}</span>{win_html}{fb}',
                     unsafe_allow_html=True,
                 )
 
@@ -368,12 +462,13 @@ with chat_col:
             resp.raise_for_status()
             data = resp.json()
             turn_id = data["turn_id"]
+            action_props = data.get("action_properties", {})
             st.session_state.source_cache[turn_id] = {
                 "turn_id": turn_id,
                 "mode_used": data["mode_used"],
                 "fallback_used": data["fallback_used"],
                 "sources": data.get("sources", []),
-                "action_properties": data.get("action_properties", {}),
+                "action_properties": action_props,
                 "query": prompt_to_send,
                 "answer": data["answer"],
             }
@@ -388,6 +483,7 @@ with chat_col:
                     "turn_id": turn_id,
                     "mode_used": data["mode_used"],
                     "fallback_used": data["fallback_used"],
+                    "winning_engine": action_props.get("winning_engine"),
                 }
             )
             st.session_state.active_turn_id = turn_id
@@ -404,11 +500,16 @@ with inspector_col:
     if active_tid:
         payload = fetch_sources(active_tid) or {}
         props = payload.get("action_properties", {})
+        mode_used = payload.get("mode_used", selected_mode)
+        winner_engine = props.get("winning_engine", "—")
+        top_score = props.get("top_score")
+        top_score_label = f"{top_score}" if top_score is not None else "—"
         st.markdown(
             f"""
             <div class="nel-card">
               <strong>Turn:</strong> <span class="nel-meta-pill">{active_tid}</span><br/>
-              <strong>Mode:</strong> <span class="nel-meta-pill">{payload.get("mode_used", "hybrid")}</span><br/>
+              <strong>Mode:</strong> <span class="nel-meta-pill">{mode_used}</span><br/>
+              <strong>Winner:</strong> <span class="nel-meta-pill">{winner_engine}</span> (score: {top_score_label})<br/>
               <strong>Guardrail:</strong> <span class="nel-meta-pill">{props.get("guardrails_status", "pass")}</span><br/>
               <strong>Tracing:</strong> <span class="nel-meta-pill">{props.get("tracing_enabled", True)}</span><br/>
               <strong>Web-BM25 Fallback:</strong> <span class="nel-meta-pill">{payload.get("fallback_used", False)}</span>
@@ -417,24 +518,8 @@ with inspector_col:
             unsafe_allow_html=True,
         )
 
-        st.markdown(
-            '<div class="nel-source-heading">Source</div>', unsafe_allow_html=True
-        )
-
         sources = payload.get("sources", [])
-        if not sources:
-            st.info("No retrieved evidence cached for this turn.")
-        for idx, src in enumerate(sources, start=1):
-            with st.expander(
-                f"{idx}. {src.get('section_title', 'Source')} [{src.get('retrieval_engine')}]",
-                expanded=(idx == 1),
-            ):
-                st.write(f"**URL:** {src.get('url')}")
-                if src.get("score") is not None:
-                    st.write(f"**Score:** {src.get('score')}")
-                if src.get("graph_path"):
-                    st.code(src.get("graph_path"), language="text")
-                st.write(src.get("excerpt", ""))
+        _render_sources_section(sources, mode_used=mode_used)
 
         if st.button("Run DeepEval Check", key=f"eval_{active_tid}"):
             try:
@@ -443,7 +528,10 @@ with inspector_col:
                     json={
                         "query": payload.get("query", ""),
                         "answer": payload.get("answer", ""),
-                        "retrieval_context": [s.get("excerpt", "") for s in sources],
+                        "retrieval_context": [
+                            s.get("excerpt") or _format_graph_path(s.get("graph_path"))
+                            for s in sources
+                        ],
                     },
                     timeout=60,
                 ).json()

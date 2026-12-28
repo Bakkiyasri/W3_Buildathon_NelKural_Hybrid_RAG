@@ -1,5 +1,6 @@
 import os
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +39,6 @@ except Exception:  # pragma: no cover
         return _decorator
 
     def tracing_context(*_args, **_kwargs):
-        from contextlib import nullcontext
-
         return nullcontext()
 
 
@@ -73,13 +72,10 @@ langchain_project = (
     or "LangChain_Tracing"
 ).strip()
 
-# Mirror both LANGCHAIN_* and LANGSMITH_* keys so LangChain + LangSmith clients agree
 if tracing_enabled:
     os.environ["LANGSMITH_TRACING"] = "true"
     os.environ["LANGCHAIN_TRACING_V2"] = "true"
     os.environ["LANGSMITH_ENDPOINT"] = langchain_endpoint
-    os.environ["LANGCHAIN_ENDPOINT"] = langchain_endpoint
-    os.environ["LANGSMITH_PROJECT"] = langchain_project
     os.environ["LANGCHAIN_PROJECT"] = langchain_project
     if langchain_api_key:
         os.environ["LANGSMITH_API_KEY"] = langchain_api_key
@@ -87,6 +83,14 @@ if tracing_enabled:
 
 openai_chat_model = getattr(settings, "openai_chat_model", "gpt-4o-mini")
 neo4j_uri = getattr(settings, "neo4j_uri", "") or "local_fallback"
+
+ENGINE_TIE_PRIORITY = {
+    "hybrid": 0,
+    "faiss": 1,
+    "bm25": 1,
+    "web_bm25": 2,
+    "kgraph": 3,
+}
 
 app = FastAPI(
     title="NelKural — The voice of Paddy API",
@@ -131,6 +135,48 @@ def _detect_language(query: str) -> str:
     return "en"
 
 
+def _normalize_score(val: float | None) -> float:
+    if val is None:
+        return -1.0
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return -1.0
+    # Clamp unnormalized scores > 1.0 gently so comparison stays bounded while preserving rank
+    if num > 1.0:
+        return 1.0 - (1.0 / (1.0 + num))
+    return num
+
+
+def _select_highest_scoring_evidence(
+    sources: list[SourceEvidence],
+    limit: int,
+    min_margin: float = 0.0,
+) -> tuple[list[SourceEvidence], str, float | None]:
+    """Rank evidence by highest normalized score first so the winning source drives synthesis."""
+    if not sources:
+        return [], "none", None
+
+    ranked = sorted(
+        sources,
+        key=lambda s: (
+            -_normalize_score(s.score),
+            ENGINE_TIE_PRIORITY.get((s.retrieval_engine or "").lower(), 9),
+        ),
+    )
+
+    top_norm = _normalize_score(ranked[0].score)
+    winner_engine = ranked[0].retrieval_engine or "unknown"
+
+    if min_margin > 0.0:
+        filtered = [
+            s for s in ranked if _normalize_score(s.score) >= (top_norm - min_margin)
+        ]
+        ranked = filtered or [ranked[0]]
+
+    return ranked[:limit], winner_engine, ranked[0].score
+
+
 @traceable(name="NelKural.chat_pipeline", run_type="chain")
 def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatResponse:
     input_check = guardrails.check_input(req.query)
@@ -142,6 +188,8 @@ def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatRe
             "tracing_project": langchain_project,
             "scope": req.scope,
             "officer_level": req.officer_level,
+            "winning_engine": "none",
+            "top_score": None,
         }
         TURN_CACHE[turn_id] = {
             "turn_id": turn_id,
@@ -164,22 +212,32 @@ def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatRe
 
     sources: list[SourceEvidence] = []
     fallback_used = False
+    winner_engine = "none"
+    top_score: float | None = None
 
     if req.mode == "traditional":
-        sources, fallback_used = rag_service.retrieve(
+        rag_hits, fallback_used = rag_service.retrieve(
             query=req.query,
             scope=req.scope,
             top_k=req.top_k,
         )
+        sources, winner_engine, top_score = _select_highest_scoring_evidence(
+            rag_hits,
+            limit=max(req.top_k, 1),
+        )
     elif req.mode == "kgraph":
-        sources = kg_service.retrieve(
+        kg_hits = kg_service.retrieve(
             query=req.query,
             scope=req.scope,
             officer_level=req.officer_level,
             top_k=req.top_k,
         )
+        sources, winner_engine, top_score = _select_highest_scoring_evidence(
+            kg_hits,
+            limit=max(req.top_k, 1),
+        )
         fallback_used = False
-    else:  # hybrid
+    else:  # hybrid — highest-scoring source drives the response
         rag_hits, rag_fallback = rag_service.retrieve(
             query=req.query,
             scope=req.scope,
@@ -191,7 +249,12 @@ def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatRe
             officer_level=req.officer_level,
             top_k=req.top_k,
         )
-        sources = (rag_hits + kg_hits)[: max(req.top_k * 2, req.top_k)]
+        combined = rag_hits + kg_hits
+        sources, winner_engine, top_score = _select_highest_scoring_evidence(
+            combined,
+            limit=max(req.top_k, 1),
+            min_margin=0.0,
+        )
         fallback_used = rag_fallback
 
     answer = rag_service.synthesize_answer(
@@ -210,6 +273,8 @@ def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatRe
         "scope": req.scope,
         "officer_level": req.officer_level,
         "language_detected": lang_hint,
+        "winning_engine": winner_engine,
+        "top_score": top_score,
     }
 
     TURN_CACHE[turn_id] = {
