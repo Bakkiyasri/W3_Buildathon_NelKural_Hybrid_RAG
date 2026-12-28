@@ -395,10 +395,10 @@ with st.expander(
     expanded=len(st.session_state.messages) == 0,
 ):
     st.markdown("""
-- **Quality Seeds & Training:** Seed Multiplication and Seed Village schemes (up to 50% subsidy on foundation/certified seeds plus 3-day training) — *e.g., "Which documents do I need for 50% seed subsidy?"*
-- **Crop Yield & Demonstrations:** SRI cultivation, integrated pest management (IPM), Farmer Field Schools (FFS), and IAMWARM water-user demonstrations — *e.g., "How does SRI paddy differ from regular transplanting?"*
-- **Farm Inputs & Support:** Tamil Nadu subsidies for hybrid/HYV seeds, micronutrients, and plant protection — *e.g., "What micronutrient support is available for samba paddy?"*
-- **Eligibility & Who to Contact:** Scheme rules, required documents, and escalation contacts from village (**AAO**) and block (**ASO/DAO/AO/ADA**) to district (**JDA**) in English, Tamil (தமிழ்), or Tanglish.
+- **Quality Seeds & Training:** 
+- **Crop Yield & Demonstrations:** 
+- **Farm Inputs & Support:** 
+- **Eligibility & Who to Contact:** 
         """)
 
 # Multilingual Search label
