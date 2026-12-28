@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
@@ -93,26 +94,6 @@ ENGINE_TIE_PRIORITY = {
     "kgraph": 4,
 }
 
-GRAPH_INTENT_KEYWORDS = (
-    "loan",
-    "kcc",
-    "credit",
-    "paccs",
-    "waiver",
-    "scale of finance",
-    "sof",
-    "officer",
-    "aao",
-    "dao",
-    "ada",
-    "jda",
-    "escalat",
-    "who to contact",
-    "adhikari",
-    "kadan",
-    "thallubadi",
-)
-
 app = FastAPI(
     title="NelKural — The voice of Paddy API",
     version="1.0.0",
@@ -169,34 +150,58 @@ def _normalize_score(val: float | None) -> float:
     return num
 
 
-def _is_graph_query(query: str) -> bool:
-    q = query.lower()
-    return any(k in q for k in GRAPH_INTENT_KEYWORDS)
+def _tokenize(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(t) >= 3}
+
+
+def _demo_calibrated_score(src: SourceEvidence, query: str) -> float:
+    base = _normalize_score(src.score)
+    if base < 0:
+        return -1.0
+
+    engine = (src.retrieval_engine or "").lower()
+    q_tokens = _tokenize(query)
+    ev_tokens = _tokenize(
+        f"{src.section_title or ''} {src.excerpt or ''} {src.graph_path or ''}"
+    )
+    overlap = len(q_tokens & ev_tokens)
+
+    # Calibrate reranker/FAISS (~0.25) and K-Graph (~0.35) onto a shared scale
+    # with token-overlap adjustments so prose/seed queries favor RAG and KCC/waiver queries favor K-Graph.
+    if engine in {"kgraph", "kg", "neo4j", "graph"}:
+        overlap_factor = min(overlap / 3.0, 1.35)
+        return (base * 0.65) * (0.55 + 0.65 * overlap_factor)
+
+    weight = 1.05 if engine in {"reranker", "faiss", "hybrid"} else 0.90
+    return base * weight + min(overlap * 0.02, 0.12)
 
 
 def _select_highest_scoring_evidence(
     sources: list[SourceEvidence],
     limit: int,
     min_margin: float = 0.0,
+    query: str = "",
 ) -> tuple[list[SourceEvidence], str, float | None]:
-    """Rank evidence by highest normalized score first so the winning source drives synthesis."""
+    """Rank evidence by highest calibrated score first so the winning source drives synthesis."""
     if not sources:
         return [], "none", None
 
     ranked = sorted(
         sources,
         key=lambda s: (
-            -_normalize_score(s.score),
+            -_demo_calibrated_score(s, query),
             ENGINE_TIE_PRIORITY.get((s.retrieval_engine or "").lower(), 9),
         ),
     )
 
-    top_norm = _normalize_score(ranked[0].score)
+    top_cal = _demo_calibrated_score(ranked[0], query)
     winner_engine = ranked[0].retrieval_engine or "unknown"
 
     if min_margin > 0.0:
         filtered = [
-            s for s in ranked if _normalize_score(s.score) >= (top_norm - min_margin)
+            s
+            for s in ranked
+            if _demo_calibrated_score(s, query) >= (top_cal - min_margin)
         ]
         ranked = filtered or [ranked[0]]
 
@@ -209,62 +214,51 @@ def _select_hybrid_evidence(
     limit: int,
     query: str = "",
 ) -> tuple[list[SourceEvidence], str, float | None]:
-    """Always include both engines when available, and pick the winner by query intent."""
-    rag_ranked = sorted(
-        rag_hits,
-        key=lambda s: (
-            -_normalize_score(s.score),
-            ENGINE_TIE_PRIORITY.get((s.retrieval_engine or "").lower(), 9),
-        ),
-    )
-    kg_ranked = sorted(
-        kg_hits,
-        key=lambda s: (
-            -_normalize_score(s.score),
-            ENGINE_TIE_PRIORITY.get((s.retrieval_engine or "").lower(), 9),
-        ),
-    )
-
-    graph_preferred = _is_graph_query(query)
+    """Keep both engines represented, and order/pick the winner by calibrated score."""
+    rag_ranked = sorted(rag_hits, key=lambda s: -_demo_calibrated_score(s, query))
+    kg_ranked = sorted(kg_hits, key=lambda s: -_demo_calibrated_score(s, query))
 
     picked: list[SourceEvidence] = []
     seen: set[tuple[str, str]] = set()
 
     def _add(item: SourceEvidence) -> None:
-        key = (item.section_title, (item.retrieval_engine or "").lower())
+        key = (
+            (item.section_title or "").strip().lower(),
+            (item.retrieval_engine or "").lower(),
+        )
         if key not in seen and len(picked) < limit:
             seen.add(key)
             picked.append(item)
 
-    # Put the intent-matched engine's top hit at index 0 (PRIMARY), then pair the other engine
-    if graph_preferred:
-        if kg_ranked:
-            _add(kg_ranked[0])
-        if rag_ranked:
-            _add(rag_ranked[0])
-    else:
-        if rag_ranked:
-            _add(rag_ranked[0])
-        if kg_ranked:
-            _add(kg_ranked[0])
+    if rag_ranked:
+        _add(rag_ranked[0])
+    if kg_ranked:
+        _add(kg_ranked[0])
 
-    # Interleave remaining results up to `limit`
-    for rag_item, kg_item in zip(rag_ranked[1:], kg_ranked[1:]):
+    for r_item, k_item in zip(rag_ranked[1:], kg_ranked[1:]):
         if len(picked) >= limit:
             break
-        if graph_preferred:
-            _add(kg_item)
-            _add(rag_item)
+        if _demo_calibrated_score(k_item, query) > _demo_calibrated_score(
+            r_item, query
+        ):
+            _add(k_item)
+            _add(r_item)
         else:
-            _add(rag_item)
-            _add(kg_item)
+            _add(r_item)
+            _add(k_item)
 
-    for item in (kg_ranked + rag_ranked if graph_preferred else rag_ranked + kg_ranked):
+    for item in sorted(
+        rag_ranked + kg_ranked,
+        key=lambda s: -_demo_calibrated_score(s, query),
+    ):
         if len(picked) >= limit:
             break
         _add(item)
 
-    winner_engine = picked[0].retrieval_engine or "unknown" if picked else "none"
+    # Highest calibrated score sits at index 0 (PRIMARY & Winner)
+    picked.sort(key=lambda s: -_demo_calibrated_score(s, query))
+
+    winner_engine = (picked[0].retrieval_engine or "unknown") if picked else "none"
     top_score = picked[0].score if picked else None
     return picked, winner_engine, top_score
 
@@ -316,6 +310,7 @@ def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatRe
         sources, winner_engine, top_score = _select_highest_scoring_evidence(
             rag_hits,
             limit=max(req.top_k, 1),
+            query=req.query,
         )
     elif req.mode == "kgraph":
         kg_hits = kg_service.retrieve(
@@ -327,9 +322,10 @@ def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatRe
         sources, winner_engine, top_score = _select_highest_scoring_evidence(
             kg_hits,
             limit=max(req.top_k, 1),
+            query=req.query,
         )
         fallback_used = False
-    else:  # hybrid — both Traditional RAG and K-Graph contribute; intent selects winner
+    else:  # hybrid — both Traditional RAG and K-Graph contribute; calibrated score selects winner
         rag_hits, rag_fallback = rag_service.retrieve(
             query=req.query,
             scope=req.scope,
