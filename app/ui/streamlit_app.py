@@ -329,7 +329,7 @@ def _render_sources_section(sources: list[dict[str, Any]], mode_used: str) -> No
 
     if mode_used == "hybrid":
         st.markdown(
-            '<div class="nel-source-heading">Ranked Sources (Highest Score First)</div>',
+            '<div class="nel-source-heading">Ranked Sources (Relevant answer First)</div>',
             unsafe_allow_html=True,
         )
         for idx, src in enumerate(sources, start=1):
@@ -428,7 +428,7 @@ if img_path.is_file():
 else:
     farmer_img_src = "https://upload.wikimedia.org/wikipedia/commons/thumb/3/3a/Rice_paddy_field_in_Tamil_Nadu.jpg/640px-Rice_paddy_field_in_Tamil_Nadu.jpg"
 
-source_url = os.getenv("TNAU_SCHEMES_URL")
+source_url = "https://agritech.tnau.ac.in/expert_system/paddy/Schemes.html#cs"
 st.markdown(
     f"""
     <style>
@@ -484,8 +484,7 @@ st.markdown(
 st.markdown(
     """
     <div class="nel-disclaimer">
-      <strong>Tamil Nadu Scope Notice:</strong> Kerala-specific entries (such as <em>Crop Insurance Scheme: Kerala</em>)
-      are excluded because NelKural serves Tamil Nadu paddy farmers.
+      <strong>Tamil Nadu Scope Notice:</strong> Only schemes and entries applicable to Tamil Nadu are included.
     </div>
     """,
     unsafe_allow_html=True,
@@ -508,19 +507,19 @@ with ctrl1:
     }
     selected_mode = mode_map[mode_label]
 
-with ctrl2:
-    scope_label = st.selectbox(
-        "Scheme Scope",
-        options=["All TN Applicable", "State Level", "Central Level"],
-        index=0,
-        key=f"scope_select_{st.session_state.reset_version}",
-    )
-    scope_map = {
-        "All TN Applicable": "all",
-        "State Level": "state",
-        "Central Level": "central",
-    }
-    selected_scope = scope_map[scope_label]
+# with ctrl2:
+#     scope_label = st.selectbox(
+#         "Scheme Scope",
+#         options=["All TN Applicable", "State Level", "Central Level"],
+#         index=0,
+#         key=f"scope_select_{st.session_state.reset_version}",
+#     )
+#     scope_map = {
+#         "All TN Applicable": "all",
+#         "State Level": "state",
+#         "Central Level": "central",
+#     }
+#     selected_scope = scope_map[scope_label]
 
 with ctrl3:
     top_k = st.slider(
@@ -551,18 +550,18 @@ with ctrl4:
 
 # Capability Welcome Card
 with st.expander(
-    "Capability Overview — What NelKural Answers",
+    "நெல்குரல் AI தரும் பதில்கள்",
     expanded=len(st.session_state.messages) == 0,
 ):
     st.markdown("""
-- **Quality Seeds & Training:** 
-- **Crop Yield & Demonstrations:** 
-- **Farm Inputs & Support:** 
-- **Eligibility & Who to Contact:** 
+- **விவசாயத் திட்டங்கள்:** விதைத் தேர்வு, பயிற்சி, அரசு மானியங்கள் மற்றும் பயிர் வழிகாட்டுதல்
+- **பண்ணை இயந்திரமயமாக்கல் திட்டங்கள்** டிராக்டர், அறுவடை இயந்திரங்கள் மற்றும் உபகரண மானியங்கள்
+- **கடன் திட்டங்கள்:** பயிர்க்கடன், வட்டி மானியம் மற்றும் எளிய நிதி உதவி விவரங்கள்
+- **தகுதிகள் மற்றும் தொடர்புகள்:** திட்டத் தகுதிகள் மற்றும் அணுக வேண்டிய அதிகாரிகள், அலுவலக விவரங்கள்
         """)
 
 # Multilingual Search label
-st.markdown("**Multilingual Search: English · தமிழ் · Tanglish**")
+st.markdown("**Ask in English · தமிழ் · Tanglish**")
 
 # Main Chat + Source Inspector Layout
 chat_col, inspector_col = st.columns([1.75, 1.0])
@@ -614,7 +613,7 @@ with chat_col:
                 json={
                     "query": prompt_to_send,
                     "mode": selected_mode,
-                    "scope": selected_scope,
+                    "scope": "all",
                     "officer_level": "all",
                     "top_k": top_k,
                 },
@@ -668,11 +667,11 @@ with inspector_col:
         st.markdown(
             f"""
             <div class="nel-card">
+              <strong>Tracing:</strong> <span class="nel-meta-pill">{props.get("tracing_enabled", True)}</span><br/>
               <strong>Turn:</strong> <span class="nel-meta-pill">{active_tid}</span><br/>
               <strong>Mode:</strong> <span class="nel-meta-pill">{mode_used}</span><br/>
               <strong>Winner:</strong> <span class="nel-meta-pill">{winner_engine}</span> (score: {top_score_label})<br/>
               <strong>Guardrail:</strong> <span class="nel-meta-pill">{props.get("guardrails_status", "pass")}</span><br/>
-              <strong>Tracing:</strong> <span class="nel-meta-pill">{props.get("tracing_enabled", True)}</span><br/>
               <strong>Web-BM25 Fallback:</strong> <span class="nel-meta-pill">{payload.get("fallback_used", False)}</span>
             </div>
             """,
