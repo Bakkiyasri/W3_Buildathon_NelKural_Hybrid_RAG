@@ -293,7 +293,7 @@ def _run_chat_pipeline(req: ChatRequest, turn_id: str, lang_hint: str) -> ChatRe
     if not input_check.allowed:
         sources: list[SourceEvidence] = []
         action_props = {
-            "guardrails_status": "blocked_input",
+            "guardrails_status": "blocked",
             "tracing_enabled": tracing_enabled,
             "tracing_project": langchain_project,
             "scope": req.scope,
