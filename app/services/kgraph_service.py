@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,37 @@ CREDIT_QUERY_TOKENS = (
     "sof",
     "gold",
 )
+
+
+def _parse_graph_path(
+    graph_path: str,
+    nodes: dict[str, dict[str, Any]],
+    edges: list[dict[str, Any]],
+    seen_edges: set[tuple[str, str, str]],
+) -> None:
+    if not graph_path:
+        return
+    pattern = re.compile(
+        r"\(([^():]+?)(?::([^)]+?))?\)\s*-\[:([^\]]+?)\]->\s*(?=\(([^():]+?)(?::([^)]+?))?\))"
+    )
+    for src_raw, src_lbl, rel_raw, dst_raw, dst_lbl in pattern.findall(graph_path):
+        src_id = src_raw.strip()
+        dst_id = dst_raw.strip()
+        rel = rel_raw.strip()
+        if not src_id or not dst_id:
+            continue
+        nodes.setdefault(
+            src_id,
+            {"id": src_id, "label": src_id, "group": (src_lbl or "Entity").strip()},
+        )
+        nodes.setdefault(
+            dst_id,
+            {"id": dst_id, "label": dst_id, "group": (dst_lbl or "Entity").strip()},
+        )
+        edge_key = (src_id, dst_id, rel)
+        if edge_key not in seen_edges:
+            seen_edges.add(edge_key)
+            edges.append({"source": src_id, "target": dst_id, "label": rel})
 
 
 class KGraphService:
@@ -232,9 +264,11 @@ class KGraphService:
                 0.25
                 if (
                     is_credit_query
-                    and "loan" in category
-                    or "credit" in category
-                    or "waiver" in category
+                    and (
+                        "loan" in category
+                        or "credit" in category
+                        or "waiver" in category
+                    )
                 )
                 else 0.0
             )
@@ -283,3 +317,86 @@ class KGraphService:
             )
 
         return results
+
+    def get_turn_subgraph(
+        self,
+        query: str,
+        sources: list[dict[str, Any]],
+        max_edges: int = 25,
+    ) -> dict[str, Any]:
+        """Return structured nodes and edges for a turn from Neo4j, with graph_path fallback."""
+        nodes: dict[str, dict[str, Any]] = {}
+        edges: list[dict[str, Any]] = []
+        seen_edges: set[tuple[str, str, str]] = set()
+        graph_source = "graph_path_fallback"
+        error_msg: str | None = None
+
+        tokens = [t.lower() for t in query.split() if len(t) > 2][:6]
+        if self._driver is not None and tokens:
+            cypher = """
+            MATCH (s:Scheme)-[r]->(m)
+            WHERE any(t IN $tokens WHERE
+                toLower(coalesce(s.title, s.name, '')) CONTAINS t OR
+                toLower(coalesce(m.name, m.title, '')) CONTAINS t
+            )
+            RETURN coalesce(s.title, s.name, toString(id(s))) AS src,
+                   labels(s)[0] AS src_lbl,
+                   type(r) AS rel,
+                   coalesce(m.name, m.title, toString(id(m))) AS dst,
+                   labels(m)[0] AS dst_lbl
+            LIMIT $limit
+            """
+            try:
+                with self._driver.session() as session:
+                    rows = session.run(cypher, tokens=tokens, limit=max_edges)
+                    for rec in rows:
+                        src_id = str(rec.get("src") or "").strip()
+                        dst_id = str(rec.get("dst") or "").strip()
+                        rel = str(rec.get("rel") or "RELATED_TO").strip()
+                        if not src_id or not dst_id:
+                            continue
+                        nodes.setdefault(
+                            src_id,
+                            {
+                                "id": src_id,
+                                "label": src_id,
+                                "group": str(rec.get("src_lbl") or "Scheme"),
+                            },
+                        )
+                        nodes.setdefault(
+                            dst_id,
+                            {
+                                "id": dst_id,
+                                "label": dst_id,
+                                "group": str(rec.get("dst_lbl") or "Entity"),
+                            },
+                        )
+                        edge_key = (src_id, dst_id, rel)
+                        if edge_key not in seen_edges:
+                            seen_edges.add(edge_key)
+                            edges.append(
+                                {"source": src_id, "target": dst_id, "label": rel}
+                            )
+                if edges:
+                    graph_source = "neo4j"
+            except Exception as exc:
+                error_msg = str(exc)
+
+        if not edges:
+            for src in sources:
+                _parse_graph_path(
+                    str(src.get("graph_path") or ""), nodes, edges, seen_edges
+                )
+                if len(edges) >= max_edges:
+                    break
+
+        payload: dict[str, Any] = {
+            "query": query,
+            "nodes": list(nodes.values()),
+            "edges": edges[:max_edges],
+            "source": graph_source,
+            "neo4j_connected": self.is_connected(),
+        }
+        if error_msg and not edges:
+            payload["error"] = error_msg
+        return payload

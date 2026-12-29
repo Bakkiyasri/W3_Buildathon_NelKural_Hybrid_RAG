@@ -1,10 +1,53 @@
+import base64
 import os
+from pathlib import Path
 from typing import Any
 
 import requests
 import streamlit as st
 
 API_BASE = os.getenv("NELKURAL_API_URL", "http://127.0.0.1:8000")
+
+NODE_COLORS = {
+    "Scheme": "#2E6F40",
+    "Institution": "#4E3B2C",
+    "Committee": "#8C5A2B",
+    "Department": "#1E4D2B",
+    "OfficerLevel": "#B45309",
+    "Entity": "#546E7A",
+}
+
+FALLBACK_FARMER_SVG = (
+    "data:image/svg+xml;utf8,"
+    "%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='100' viewBox='0 0 160 100'%3E"
+    "%3Crect width='160' height='62' fill='%2387CEEB'/%3E"
+    "%3Ccircle cx='128' cy='22' r='12' fill='%23F59E0B'/%3E"
+    "%3Crect y='62' width='160' height='38' fill='%234E9F3D'/%3E"
+    "%3Cpath d='M0 72 Q40 62 80 72 T160 72 L160 100 L0 100 Z' fill='%232E6F40'/%3E"
+    "%3Ccircle cx='76' cy='46' r='8' fill='%238C5A2B'/%3E"
+    "%3Crect x='69' y='54' width='14' height='18' rx='3' fill='%23FFFFFF'/%3E"
+    "%3Cpath d='M64 43 Q76 34 88 43 Z' fill='%23D97706'/%3E"
+    "%3C/svg%3E"
+)
+
+
+def _resolve_farmer_image_src() -> str:
+    env_path = os.getenv("NELKURAL_FARMER_IMAGE_PATH", "").strip()
+    candidates = [
+        Path(env_path) if env_path else None,
+        Path("assets/farmer_paddy_field.jpg"),
+        Path("assets/farmer_paddy_field.png"),
+        Path("app/ui/assets/farmer_paddy_field.jpg"),
+        Path("app/ui/assets/farmer_paddy_field.png"),
+    ]
+    for path in candidates:
+        if path and path.exists() and path.is_file():
+            ext = path.suffix.lower().lstrip(".") or "jpeg"
+            mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+            encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+            return f"data:{mime};base64,{encoded}"
+    return FALLBACK_FARMER_SVG
+
 
 st.set_page_config(
     page_title="நெல்குரல் — The voice of Paddy",
@@ -28,6 +71,18 @@ st.markdown(
         padding: 1.1rem 1.4rem;
         border-radius: 14px;
         margin-bottom: 0.75rem;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+      }
+      .nel-header-img {
+        width: 128px;
+        height: 78px;
+        object-fit: cover;
+        border-radius: 10px;
+        border: 2px solid rgba(255, 255, 255, 0.75);
+        flex-shrink: 0;
       }
       .nel-caption {
         color: #EAF5EC !important;
@@ -119,7 +174,7 @@ st.markdown(
         color: #163B20 !important;
       }
 
-      /* Action buttons (e.g., Clear, Run DeepEval Check) */
+      /* Action buttons (e.g., Clear, Run DeepEval Check, Show neo4j graph) */
       div.stButton > button {
         background-color: #2E6F40 !important;
         color: #FFFFFF !important;
@@ -194,6 +249,8 @@ if "active_turn_id" not in st.session_state:
     st.session_state.active_turn_id = None
 if "source_cache" not in st.session_state:
     st.session_state.source_cache = {}
+if "graph_cache" not in st.session_state:
+    st.session_state.graph_cache = {}
 if "reset_version" not in st.session_state:
     st.session_state.reset_version = 0
 
@@ -309,17 +366,120 @@ def _render_sources_section(sources: list[dict[str, Any]], mode_used: str) -> No
             _render_source_item(idx, src, expanded=(idx <= 2))
 
 
-# Header
+def _render_neo4j_graph(graph_payload: dict[str, Any]) -> None:
+    if graph_payload.get("error") and not graph_payload.get("edges"):
+        st.warning(f"Neo4j query issue: {graph_payload['error']}")
+        return
+
+    nodes_raw = graph_payload.get("nodes") or []
+    edges_raw = graph_payload.get("edges") or []
+    if not nodes_raw and not edges_raw:
+        st.info("No Neo4j nodes or relationships returned for this question.")
+        return
+
+    st.caption(
+        f"Graph source: `{graph_payload.get('source', 'neo4j')}` · "
+        f"Nodes: {len(nodes_raw)} · Edges: {len(edges_raw)}"
+    )
+
+    try:
+        from streamlit_agraph import Config, Edge, Node, agraph
+
+        nodes = [
+            Node(
+                id=str(n["id"]),
+                label=str(n.get("label") or n["id"]),
+                size=18,
+                color=NODE_COLORS.get(str(n.get("group") or "Entity"), "#2E6F40"),
+                title=f"{n.get('group', 'Entity')}: {n.get('label', n['id'])}",
+            )
+            for n in nodes_raw
+        ]
+        edges = [
+            Edge(
+                source=str(e["source"]),
+                target=str(e["target"]),
+                label=str(e.get("label") or ""),
+                color="#4E3B2C",
+            )
+            for e in edges_raw
+        ]
+        config = Config(width=460, height=320, directed=True, physics=True)
+        agraph(nodes=nodes, edges=edges, config=config)
+    except ImportError:
+        lines = ["digraph G {"]
+        for e in edges_raw:
+            s = str(e["source"]).replace('"', '\\"')
+            t = str(e["target"]).replace('"', '\\"')
+            lbl = str(e.get("label") or "").replace('"', '\\"')
+            lines.append(f'  "{s}" -> "{t}" [label="{lbl}"];')
+        lines.append("}")
+        st.graphviz_chart("\n".join(lines))
+
+
+img_bytes = Path("./farmer_img_src.png").read_bytes()
+farmer_img_src = f"data:image/png;base64,{base64.b64encode(img_bytes).decode('utf-8')}"
+
+# Header (with farmer in paddy agricultural field image)
+img_path = Path("./farmer_img_src.png")
+if img_path.is_file():
+    encoded_img = base64.b64encode(img_path.read_bytes()).decode("utf-8")
+    farmer_img_src = f"data:image/png;base64,{encoded_img}"
+else:
+    farmer_img_src = "https://upload.wikimedia.org/wikipedia/commons/thumb/3/3a/Rice_paddy_field_in_Tamil_Nadu.jpg/640px-Rice_paddy_field_in_Tamil_Nadu.jpg"
+
+source_url = os.getenv("TNAU_SCHEMES_URL")
 st.markdown(
-    """
-    <div class="nel-header">
-      <div style="font-size:1.65rem;font-weight:700;">🌾 நெல்குரல் </div>
-      <div class="nel-caption">The voice of Paddy — Tamil Nadu Paddy Schemes Hybrid RAG Assistant</div>
+    f"""
+    <style>
+      .nel-header-banner {{
+        position: relative;
+        background-image: linear-gradient(rgba(10, 25, 15, 0.62), rgba(10, 25, 15, 0.68)), url("{farmer_img_src}");
+        background-size: cover;
+        background-position: center;
+        border-radius: 12px;
+        padding: 24px 28px;
+        color: #ffffff;
+        overflow: hidden;
+      }}
+      .nel-header-title {{
+        font-size: 1.65rem;
+        font-weight: 700;
+        line-height: 1.25;
+        margin-bottom: 6px;
+      }}
+      .nel-header-sub {{
+        font-size: 0.98rem;
+        line-height: 1.45;
+        color: #f3f7f4;
+      }}
+      .nel-header-source {{
+        margin-top: 6px;
+        font-size: 0.92rem;
+        color: #e2f1e6;
+      }}
+      .nel-header-source a {{
+        color: #a7f3d0;
+        text-decoration: underline;
+        font-weight: 600;
+      }}
+      .nel-header-source a:hover {{
+        color: #ffffff;
+      }}
+    </style>
+
+    <div class="nel-header nel-header-banner">
+      <div>
+        <div class="nel-header-title">🌾 நெல்குரல்</div>
+        <div class="nel-header-sub">The voice of Paddy — Tamil Nadu Paddy Schemes Hybrid RAG Assistant</div>
+        <div class="nel-header-source">
+          Click here for the source link <a href="{source_url}" target="_blank" rel="noopener noreferrer">"agritech.tnau.ac.in"</a>
+        </div>
+      </div>
     </div>
     """,
     unsafe_allow_html=True,
 )
-
 # Polite Kerala Disclaimer
 st.markdown(
     """
@@ -439,6 +599,7 @@ with chat_col:
             st.session_state.messages = []
             st.session_state.active_turn_id = None
             st.session_state.source_cache = {}
+            st.session_state.graph_cache = {}
             st.session_state.reset_version += 1
             st.rerun()
 
@@ -521,7 +682,23 @@ with inspector_col:
         sources = payload.get("sources", [])
         _render_sources_section(sources, mode_used=mode_used)
 
-        if st.button("Run DeepEval Check", key=f"eval_{active_tid}"):
+        btn_eval, btn_graph = st.columns(2)
+        with btn_eval:
+            eval_clicked = st.button("Run DeepEval Check", key=f"eval_{active_tid}")
+        with btn_graph:
+            if st.button("Show neo4j graph", key=f"graph_{active_tid}"):
+                try:
+                    gr = requests.get(f"{API_BASE}/graph/{active_tid}", timeout=15)
+                    gr.raise_for_status()
+                    st.session_state.graph_cache[active_tid] = gr.json()
+                except Exception as exc:
+                    st.session_state.graph_cache[active_tid] = {
+                        "error": str(exc),
+                        "nodes": [],
+                        "edges": [],
+                    }
+
+        if eval_clicked:
             try:
                 ev = requests.post(
                     f"{API_BASE}/eval",
@@ -538,6 +715,13 @@ with inspector_col:
                 st.json(ev.get("scores", ev))
             except Exception as exc:
                 st.warning(f"Eval failed: {exc}")
+
+        if active_tid in st.session_state.graph_cache:
+            st.markdown(
+                '<div class="nel-source-heading">Neo4j Graph</div>',
+                unsafe_allow_html=True,
+            )
+            _render_neo4j_graph(st.session_state.graph_cache[active_tid])
     else:
         st.markdown(
             '<div class="nel-source-heading">Source</div>', unsafe_allow_html=True

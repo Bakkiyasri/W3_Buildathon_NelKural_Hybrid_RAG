@@ -77,7 +77,7 @@ if tracing_enabled:
     os.environ["LANGSMITH_TRACING"] = "true"
     os.environ["LANGCHAIN_TRACING_V2"] = "true"
     os.environ["LANGSMITH_ENDPOINT"] = langchain_endpoint
-    os.environ["LANGCHAIN_PROJECT"] = langchain_project
+    os.environ["LANGSMITH_PROJECT"] = langchain_project
     if langchain_api_key:
         os.environ["LANGSMITH_API_KEY"] = langchain_api_key
         os.environ["LANGCHAIN_API_KEY"] = langchain_api_key
@@ -154,6 +154,25 @@ def _tokenize(text: str) -> set[str]:
     return {t for t in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(t) >= 3}
 
 
+CREDIT_GRAPH_TOKENS = (
+    "loan",
+    "kcc",
+    "credit",
+    "paccs",
+    "waiver",
+    "scale",
+    "finance",
+    "sof",
+    "cooperative",
+    "officer",
+    "aao",
+    "dao",
+    "ada",
+    "jda",
+    "escalat",
+)
+
+
 def _demo_calibrated_score(src: SourceEvidence, query: str) -> float:
     base = _normalize_score(src.score)
     if base < 0:
@@ -165,15 +184,20 @@ def _demo_calibrated_score(src: SourceEvidence, query: str) -> float:
         f"{src.section_title or ''} {src.excerpt or ''} {src.graph_path or ''}"
     )
     overlap = len(q_tokens & ev_tokens)
+    credit_hits = sum(1 for tok in CREDIT_GRAPH_TOKENS if tok in q_tokens)
 
-    # Calibrate reranker/FAISS (~0.25) and K-Graph (~0.35) onto a shared scale
-    # with token-overlap adjustments so prose/seed queries favor RAG and KCC/waiver queries favor K-Graph.
     if engine in {"kgraph", "kg", "neo4j", "graph"}:
         overlap_factor = min(overlap / 3.0, 1.35)
-        return (base * 0.65) * (0.55 + 0.65 * overlap_factor)
+        calibrated = (base * 0.92) * (0.65 + 0.65 * overlap_factor)
+        if credit_hits >= 2:
+            calibrated += 0.18
+        elif credit_hits == 1:
+            calibrated += 0.08
+        return calibrated
 
-    weight = 1.05 if engine in {"reranker", "faiss", "hybrid"} else 0.90
-    return base * weight + min(overlap * 0.02, 0.12)
+    weight = 0.95 if engine in {"reranker", "faiss", "hybrid"} else 0.85
+    bonus = min(overlap * 0.015, 0.06) if credit_hits == 0 else 0.0
+    return base * weight + bonus
 
 
 def _select_highest_scoring_evidence(
@@ -446,6 +470,23 @@ def get_sources(turn_id: str) -> SourcesResponse:
         sources=[SourceEvidence(**item) for item in record["sources"]],
         action_properties=record["action_properties"],
     )
+
+
+@app.get("/graph/{turn_id}")
+def get_turn_graph(turn_id: str) -> dict[str, Any]:
+    record = TURN_CACHE.get(turn_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Turn '{turn_id}' not found")
+
+    sources = record.get("sources", [])
+    query = record.get("query", "")
+    subgraph = kg_service.get_turn_subgraph(
+        query=query,
+        sources=sources,
+        max_edges=25,
+    )
+    subgraph["turn_id"] = turn_id
+    return subgraph
 
 
 @app.post("/eval", response_model=EvalResponse)
